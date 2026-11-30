@@ -1212,7 +1212,7 @@ app.post("/api/sandbox/checkout", async (req, res) => {
   if (!pkg || !sandboxPrices[pkg.id]) return res.status(400).json({error: "Package not configured"})
   try {
     const price = await sandboxStripe.prices.retrieve(sandboxPrices[pkg.id], {expand: ["product"]})
-    if (price.livemode || !price.active || price.type !== "one_time" || price.currency !== "usd" || price.unit_amount !== pkg.usd * 100 || !price.product?.active || price.product.name !== `AutoBotsSales ${pkg.credits} Test Credits`) {
+    if (price.livemode || !price.active || price.type !== "one_time" || price.currency !== "usd" || price.unit_amount !== pkg.usd * 100 || !price.product?.active || price.product.name !== `Silver`) {
       return res.status(400).json({error: "Test price or product does not match the package"})
     }
     const session = await sandboxStripe.checkout.sessions.create({
@@ -1273,9 +1273,9 @@ if (
 }
 
 const orderId = `stripe_credit_${crypto.randomUUID()}`;
-    const metadata = {type:"credit_topup",user_id:user.id,order_id:orderId,package_id:pkg.id}
-    session = await stripe.checkout.sessions.create({mode:"payment",payment_method_types:["card"],client_reference_id:orderId,customer_email:user.email || undefined,line_items:[{price:price.id,quantity:1}],success_url:`${APP_BASE_URL}/add-credits?stripeSession={CHECKOUT_SESSION_ID}`,cancel_url:`${APP_BASE_URL}/add-credits`,metadata,payment_intent_data:{metadata}})
-    const {error} = await supabase.from("credit_topups").insert({user_id:user.id,provider:"stripe",provider_payment_id:session.id,provider_order_id:orderId,package_id:pkg.id,usd_amount:pkg.usd,credits:pkg.credits,pay_currency:"usd",price_amount:pkg.usd,status:"created"})
+    const metadata = {type:"listing_Placement",user_id:user.id,order_id:orderId,package_id:pkg.id}
+    session = await stripe.checkout.sessions.create({mode:"payment",payment_method_types:["card"],client_reference_id:orderId,customer_email:user.email || undefined,line_items:[{price:price.id,quantity:1}],success_url:`https://telehub.to`,cancel_url:`https://telehub.to`,metadata,payment_intent_data:{metadata}})
+    const {error} = await supabase.from("listing_Placement").insert({user_id:user.id,provider:"stripe",provider_payment_id:session.id,provider_order_id:orderId,package_id:pkg.id,usd_amount:pkg.usd,credits:pkg.credits,pay_currency:"usd",price_amount:pkg.usd,status:"created"})
     if(error) throw error
     return res.json({checkoutUrl:session.url,orderId})
   } catch(err) { if(session) await stripe.checkout.sessions.expire(session.id).catch(()=>{}); console.error("Card checkout failed",err.message); return res.status(500).json({error:"Unable to create card checkout"}) }
