@@ -16,7 +16,7 @@ app.use((req, res, next) => {
   if (
     req.path === "/api/nowpayments/ipn" ||
     req.path === "/api/nowpayments/guest-ipn" ||
-    req.path === "/api/stripe/webhook"
+    req.path === "/api/stripe/webhook" || req.path === "/api/sandbox/webhook"
   ) {
     return next()
   }
@@ -1184,6 +1184,72 @@ app.get("/", (req, res) => {
 })
 
 
+
+// Card payments disabled pending merchant approval. Existing webhooks remain
+// available for historical payment reconciliation.
+const CREDIT_PACKAGE_CATALOG = Object.freeze([
+  { id: "credits_500", usd: 5, credits: 500 },
+  { id: "credits_1000", usd: 10, credits: 1000 },
+  { id: "credits_10000", usd: 100, credits: 10000 },
+])
+// Isolated sandbox checkout. Never writes to production wallets or orders.
+const sandboxKey = process.env.STRIPE_TEST_SECRET_KEY || ""
+const sandboxStripe = sandboxKey.startsWith("sk_test_") ? new Stripe(sandboxKey) : null
+const sandboxEnabled = Boolean(sandboxStripe && process.env.STRIPE_TEST_WEBHOOK_SECRET && process.env.STRIPE_SANDBOX_ENABLED === "true")
+const sandboxPrices = {
+  credits_500: process.env.STRIPE_TEST_PRICE_5,
+  credits_1000: process.env.STRIPE_TEST_PRICE_10,
+  credits_10000: process.env.STRIPE_TEST_PRICE_100,
+}
+// Ephemeral test ledger: restart clears it. No production fulfillment.
+const sandboxSessions = new Map()
+app.post("/api/sandbox/checkout", async (req, res) => {
+  if (!sandboxEnabled) return res.status(503).json({error: "Sandbox unavailable"})
+  const user = await requireUser(req, res)
+  if (!user) return
+  const pkg = CREDIT_PACKAGE_CATALOG.find(p => p.id === req.body?.packageId)
+  if (!pkg || !sandboxPrices[pkg.id]) return res.status(400).json({error: "Package not configured"})
+  try {
+    const price = await sandboxStripe.prices.retrieve(sandboxPrices[pkg.id], {expand: ["product"]})
+    if (price.livemode || !price.active || price.type !== "one_time" || price.currency !== "usd" || price.unit_amount !== pkg.usd * 100 || !price.product?.active || price.product.name !== `AutoBotsSales ${pkg.credits} Test Credits`) {
+      return res.status(400).json({error: "Test price or product does not match the package"})
+    }
+    const session = await sandboxStripe.checkout.sessions.create({
+      mode: "payment", line_items: [{price: price.id, quantity: 1}], payment_method_types: ["card"],
+      success_url: `${APP_BASE_URL}/add-credits?sandboxSession={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${APP_BASE_URL}/add-credits`, metadata: {type: "sandbox_credit_test", user_id: user.id, package_id: pkg.id}
+    })
+    sandboxSessions.set(session.id, {userId: user.id, pkg, paid: false})
+    return res.json({checkoutUrl: session.url})
+  } catch (err) { console.error("Sandbox checkout failed", err.message); return res.status(400).json({error: "Unable to create test checkout; check test configuration"}) }
+})
+app.post("/api/sandbox/webhook", express.raw({type: "application/json"}), (req, res) => {
+  if (!sandboxEnabled) return res.sendStatus(503)
+  let event
+  try { event = sandboxStripe.webhooks.constructEvent(req.body, req.headers["stripe-signature"], process.env.STRIPE_TEST_WEBHOOK_SECRET) }
+  catch { return res.sendStatus(400) }
+  if (event.livemode) return res.sendStatus(400)
+  if (event.type !== "checkout.session.completed") return res.sendStatus(200)
+  const session = event.data.object
+  const row = sandboxSessions.get(session.id)
+  if (!row) return res.sendStatus(404)
+  if (session.livemode || session.payment_status !== "paid" || session.currency !== "usd" || session.amount_total !== row.pkg.usd * 100 || session.metadata?.type !== "sandbox_credit_test" || session.metadata?.user_id !== row.userId || session.metadata?.package_id !== row.pkg.id) return res.sendStatus(400)
+  row.paid = true // idempotent, isolated from real wallets
+  return res.sendStatus(200)
+})
+app.get("/api/sandbox/status", async (req, res) => {
+  const user = await requireUser(req, res)
+  if (!user) return
+  const row = sandboxSessions.get(String(req.query.session || ""))
+  if (!row || row.userId !== user.id) return res.sendStatus(404)
+  return res.json({paid: row.paid, testCredits: row.paid ? row.pkg.credits : 0})
+})
+app.get("/api/wallet/packages", (_req, res) => {
+  res.json({ packages: CREDIT_PACKAGE_CATALOG, cardPaymentsAvailable: false, sandboxAvailable: sandboxEnabled })
+})
+app.post(["/api/stripe/create-guest-order-checkout", "/api/stripe/create-credit-checkout"], (_req, res) => {
+  res.status(503).json({ error: "Card payments are currently unavailable." })
+})
 
 app.post("/api/stripe/create-guest-order-checkout", async (req, res) => {
   try {
