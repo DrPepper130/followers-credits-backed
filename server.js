@@ -1217,8 +1217,8 @@ app.post("/api/sandbox/checkout", async (req, res) => {
     }
     const session = await sandboxStripe.checkout.sessions.create({
       mode: "payment", line_items: [{price: price.id, quantity: 1}], payment_method_types: ["card"],
-      success_url: `${APP_BASE_URL}/add-credits?sandboxSession={CHECKOUT_SESSION_ID}`,
-      cancel_url: `${APP_BASE_URL}/add-credits`, metadata: {type: "sandbox_credit_test", user_id: user.id, package_id: pkg.id}
+      success_url: `https://telehub.to`,
+      cancel_url: `https://telehub.to`, metadata: {type: "sandbox_silver", user_id: user.id, package_id: pkg.id}
     })
     sandboxSessions.set(session.id, {userId: user.id, pkg, paid: false})
     return res.json({checkoutUrl: session.url})
@@ -1234,7 +1234,7 @@ app.post("/api/sandbox/webhook", express.raw({type: "application/json"}), (req, 
   const session = event.data.object
   const row = sandboxSessions.get(session.id)
   if (!row) return res.sendStatus(404)
-  if (session.livemode || session.payment_status !== "paid" || session.currency !== "usd" || session.amount_total !== row.pkg.usd * 100 || session.metadata?.type !== "sandbox_credit_test" || session.metadata?.user_id !== row.userId || session.metadata?.package_id !== row.pkg.id) return res.sendStatus(400)
+  if (session.livemode || session.payment_status !== "paid" || session.currency !== "usd" || session.amount_total !== row.pkg.usd * 100 || session.metadata?.type !== "sandbox_silver" || session.metadata?.user_id !== row.userId || session.metadata?.package_id !== row.pkg.id) return res.sendStatus(400)
   row.paid = true // idempotent, isolated from real wallets
   return res.sendStatus(200)
 })
