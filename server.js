@@ -1258,7 +1258,21 @@ app.post("/api/stripe/create-credit-checkout", async (req,res) => {
   let session
   try {
     const price = await stripe.prices.retrieve(livePrices[pkg.id], {expand:["product"]})
-if (!price.livemode || !price.active || price.type !== "one_time" || price.currency !== "usd" || price.unit_amount !== pkg.usd*100 || !price.product?.active || price.product.name !== pkg.name) return res.status(503).json({error:"Package configuration mismatch"})    const orderId = `stripe_credit_${crypto.randomUUID()}`
+if (
+    !price.livemode ||
+    !price.active ||
+    price.type !== "one_time" ||
+    price.currency !== "usd" ||
+    price.unit_amount !== pkg.usd * 100 ||
+    !price.product?.active ||
+    price.product.name !== pkg.name
+) {
+    return res.status(503).json({
+        error: "Package configuration mismatch"
+    });
+}
+
+const orderId = `stripe_credit_${crypto.randomUUID()}`;
     const metadata = {type:"credit_topup",user_id:user.id,order_id:orderId,package_id:pkg.id}
     session = await stripe.checkout.sessions.create({mode:"payment",payment_method_types:["card"],client_reference_id:orderId,customer_email:user.email || undefined,line_items:[{price:price.id,quantity:1}],success_url:`${APP_BASE_URL}/add-credits?stripeSession={CHECKOUT_SESSION_ID}`,cancel_url:`${APP_BASE_URL}/add-credits`,metadata,payment_intent_data:{metadata}})
     const {error} = await supabase.from("credit_topups").insert({user_id:user.id,provider:"stripe",provider_payment_id:session.id,provider_order_id:orderId,package_id:pkg.id,usd_amount:pkg.usd,credits:pkg.credits,pay_currency:"usd",price_amount:pkg.usd,status:"created"})
