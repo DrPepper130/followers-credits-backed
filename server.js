@@ -1189,9 +1189,9 @@ app.get("/", (req, res) => {
 // Card payments disabled pending merchant approval. Existing webhooks remain
 // available for historical payment reconciliation.
 const CREDIT_PACKAGE_CATALOG = Object.freeze([
-  { id: "credits_500", usd: 5, credits: 500 },
-  { id: "credits_1000", usd: 10, credits: 1000 },
-  { id: "credits_10000", usd: 100, credits: 10000 },
+  { id: "credits_500", publicId: "silver", name: "Silver", usd: 5, credits: 500 },
+  { id: "credits_1000", publicId: "gold", name: "Gold", usd: 10, credits: 1000 },
+  { id: "credits_10000", publicId: "sponsor", name: "Sponsor", usd: 100, credits: 10000 },
 ])
 // Isolated sandbox checkout. Never writes to production wallets or orders.
 const sandboxKey = process.env.STRIPE_TEST_SECRET_KEY || ""
@@ -1208,7 +1208,7 @@ app.post("/api/sandbox/checkout", async (req, res) => {
   if (!sandboxEnabled) return res.status(503).json({error: "Sandbox unavailable"})
   const user = await requireUser(req, res)
   if (!user) return
-  const pkg = CREDIT_PACKAGE_CATALOG.find(p => p.id === req.body?.packageId)
+  const pkg = CREDIT_PACKAGE_CATALOG.find(p => p.id === req.body?.packageId || p.publicId === req.body?.packageId)
   if (!pkg || !sandboxPrices[pkg.id]) return res.status(400).json({error: "Package not configured"})
   try {
     const price = await sandboxStripe.prices.retrieve(sandboxPrices[pkg.id], {expand: ["product"]})
@@ -1247,13 +1247,13 @@ app.get("/api/sandbox/status", async (req, res) => {
 })
 const livePrices = {credits_500: process.env.STRIPE_PRICE_5, credits_1000: process.env.STRIPE_PRICE_10, credits_10000: process.env.STRIPE_PRICE_100}
 const liveEnabled = Boolean(stripe && process.env.STRIPE_LIVE_ENABLED === "true" && process.env.STRIPE_WEBHOOK_SECRET && Object.values(livePrices).every(v => /^price_/.test(v || "")))
-app.get("/api/wallet/packages", (_req, res) => res.json({packages: CREDIT_PACKAGE_CATALOG, cardPaymentsAvailable: liveEnabled, sandboxAvailable: sandboxEnabled}))
+app.get("/api/wallet/packages", (_req, res) => res.json({packages: CREDIT_PACKAGE_CATALOG.map(p => ({id: p.publicId, name: p.name, usd: p.usd})), cardPaymentsAvailable: liveEnabled, sandboxAvailable: sandboxEnabled}))
 // Card checkout is limited to the disclosed credit packages. No guest card checkout.
 app.post("/api/stripe/create-guest-order-checkout", (_req,res) => res.status(503).json({error:"Sign in and purchase credits to pay by card."}))
 app.post("/api/stripe/create-credit-checkout", async (req,res) => {
   if (!liveEnabled) return res.status(503).json({error:"Card payments unavailable"})
   const user = await requireUser(req,res); if (!user) return
-  const pkg = CREDIT_PACKAGE_CATALOG.find(p => p.id === req.body?.packageId)
+  const pkg = CREDIT_PACKAGE_CATALOG.find(p => p.id === req.body?.packageId || p.publicId === req.body?.packageId)
   if (!pkg) return res.status(400).json({error:"Invalid package"})
   let session
   try {
