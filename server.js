@@ -4,7 +4,8 @@ import cors from "cors"
 import { createClient } from "@supabase/supabase-js"
 const app = express()
 import Stripe from "stripe"
-const stripe = new Stripe(process.env.STRIPE_SECRET_KEY)
+const liveKey = process.env.STRIPE_SECRET_KEY || ""
+const stripe = /^(sk|rk)_live_/.test(liveKey) ? new Stripe(liveKey) : null
 
 app.use(cors({
   origin: "*",
@@ -1244,392 +1245,50 @@ app.get("/api/sandbox/status", async (req, res) => {
   if (!row || row.userId !== user.id) return res.sendStatus(404)
   return res.json({paid: row.paid, testCredits: row.paid ? row.pkg.credits : 0})
 })
-app.get("/api/wallet/packages", (_req, res) => {
-  res.json({ packages: CREDIT_PACKAGE_CATALOG, cardPaymentsAvailable: false, sandboxAvailable: sandboxEnabled })
-})
-app.post(["/api/stripe/create-guest-order-checkout", "/api/stripe/create-credit-checkout"], (_req, res) => {
-  res.status(503).json({ error: "Card payments are currently unavailable." })
-})
-
-app.post("/api/stripe/create-guest-order-checkout", async (req, res) => {
+const livePrices = {credits_500: process.env.STRIPE_PRICE_5, credits_1000: process.env.STRIPE_PRICE_10, credits_10000: process.env.STRIPE_PRICE_100}
+const liveEnabled = Boolean(stripe && process.env.STRIPE_LIVE_ENABLED === "true" && process.env.STRIPE_WEBHOOK_SECRET && Object.values(livePrices).every(v => /^price_/.test(v || "")))
+app.get("/api/wallet/packages", (_req, res) => res.json({packages: CREDIT_PACKAGE_CATALOG, cardPaymentsAvailable: liveEnabled, sandboxAvailable: sandboxEnabled}))
+// Card checkout is limited to the disclosed credit packages. No guest card checkout.
+app.post("/api/stripe/create-guest-order-checkout", (_req,res) => res.status(503).json({error:"Sign in and purchase credits to pay by card."}))
+app.post("/api/stripe/create-credit-checkout", async (req,res) => {
+  if (!liveEnabled) return res.status(503).json({error:"Card payments unavailable"})
+  const user = await requireUser(req,res); if (!user) return
+  const pkg = CREDIT_PACKAGE_CATALOG.find(p => p.id === req.body?.packageId)
+  if (!pkg) return res.status(400).json({error:"Invalid package"})
+  let session
   try {
-    const {
-      productSlug,
-      productName,
-      unitPriceUsd,
-      quantity,
-      email,
-      targetValue,
-      returnPath,
-      minQty,
-      maxQty,
-    } = req.body
-
-    const cleanQuantity = Number(quantity)
-    const cleanUnitPriceUsd = Number(unitPriceUsd)
-    const cleanEmail = String(email || "").trim().toLowerCase()
-    const cleanTargetValue = String(targetValue || "").trim()
-
-    if (!productSlug || !productName) {
-      return res.status(400).json({ error: "Missing product" })
-    }
-
-    if (!cleanEmail.includes("@")) {
-      return res.status(400).json({ error: "Valid email required" })
-    }
-
-    if (!cleanTargetValue) {
-      return res.status(400).json({ error: "Missing target value" })
-    }
-
-    if (!Number.isFinite(cleanQuantity) || cleanQuantity <= 0) {
-      return res.status(400).json({ error: "Invalid quantity" })
-    }
-
-    if (cleanQuantity < Number(minQty) || cleanQuantity > Number(maxQty)) {
-      return res.status(400).json({ error: "Invalid quantity range" })
-    }
-
-    const usdAmount = Number((cleanQuantity * cleanUnitPriceUsd).toFixed(2))
-    const amountCents = Math.round(usdAmount * 100)
-
-    const orderId = `stripe_guest_${Date.now()}_${Math.random()
-      .toString(36)
-      .slice(2, 10)}`
-
-    const appBase = APP_BASE_URL
-
-    const session = await stripe.checkout.sessions.create({
-      mode: "payment",
-      customer_email: cleanEmail,
-      success_url: `${appBase}${returnPath}?checkout=stripe&orderId=${encodeURIComponent(orderId)}&email=${encodeURIComponent(cleanEmail)}`,
-      cancel_url: `${appBase}${returnPath}`,
-      line_items: [
-        {
-          quantity: 1,
-          price_data: {
-            currency: "usd",
-            unit_amount: amountCents,
-            product_data: {
-              name: 'Course Credits',
-              description: `${cleanQuantity} units`,
-            },
-          },
-        },
-      ],
-      metadata: {
-        type: "guest_product_order",
-        order_id: orderId,
-        email: cleanEmail,
-        product_slug: productSlug,
-        product_name: productName,
-        target_value: cleanTargetValue,
-        quantity: String(cleanQuantity),
-        usd_amount: String(usdAmount),
-      },
-    })
-
-    await supabase.from("guest_order_payments").insert({
-      email: cleanEmail,
-      product_slug: productSlug,
-      product_name: productName,
-      instagram_username: cleanTargetValue,
-      quantity: cleanQuantity,
-      unit_price_usd: cleanUnitPriceUsd,
-      usd_amount: usdAmount,
-      provider: "stripe",
-      provider_payment_id: session.id,
-      provider_order_id: orderId,
-      status: "created",
-      invoice_url: session.url,
-      checkout_return_url: `${appBase}${returnPath}`,
-    })
-
-    return res.json({
-      success: true,
-      checkoutUrl: session.url,
-      orderId,
-      usdAmount,
-    })
-  } catch (err) {
-    console.error("stripe guest checkout error:", err)
-    return res.status(500).json({ error: "Server error", details: String(err) })
-  }
+    const price = await stripe.prices.retrieve(livePrices[pkg.id], {expand:["product"]})
+    if (!price.livemode || !price.active || price.type !== "one_time" || price.currency !== "usd" || price.unit_amount !== pkg.usd*100 || !price.product?.active || price.product.name !== `AutoBotsSales ${pkg.credits} Social Media Growth Credits`) return res.status(503).json({error:"Package configuration mismatch"})
+    const orderId = `stripe_credit_${crypto.randomUUID()}`
+    const metadata = {type:"credit_topup",user_id:user.id,order_id:orderId,package_id:pkg.id}
+    session = await stripe.checkout.sessions.create({mode:"payment",payment_method_types:["card"],client_reference_id:orderId,customer_email:user.email || undefined,line_items:[{price:price.id,quantity:1}],success_url:`${APP_BASE_URL}/add-credits?stripeSession={CHECKOUT_SESSION_ID}`,cancel_url:`${APP_BASE_URL}/add-credits`,metadata,payment_intent_data:{metadata}})
+    const {error} = await supabase.from("credit_topups").insert({user_id:user.id,provider:"stripe",provider_payment_id:session.id,provider_order_id:orderId,package_id:pkg.id,usd_amount:pkg.usd,credits:pkg.credits,pay_currency:"usd",price_amount:pkg.usd,status:"created"})
+    if(error) throw error
+    return res.json({checkoutUrl:session.url,orderId})
+  } catch(err) { if(session) await stripe.checkout.sessions.expire(session.id).catch(()=>{}); console.error("Card checkout failed",err.message); return res.status(500).json({error:"Unable to create card checkout"}) }
 })
-
-
-
-app.post("/api/stripe/create-credit-checkout", async (req, res) => {
+app.get("/api/stripe/status", async(req,res)=>{
+  const user=await requireUser(req,res); if(!user)return
+  const {data,error}=await supabase.from("credit_topups").select("status,credits").eq("provider","stripe").eq("provider_payment_id",String(req.query.session||"")).eq("user_id",user.id).single()
+  if(error||!data)return res.sendStatus(404)
+  return res.json(data)
+})
+app.post("/api/stripe/webhook",express.raw({type:"application/json"}),async(req,res)=>{
+  if(!stripe || !process.env.STRIPE_WEBHOOK_SECRET)return res.sendStatus(503)
+  let event
+  try {event=stripe.webhooks.constructEvent(req.body,req.headers["stripe-signature"],process.env.STRIPE_WEBHOOK_SECRET)}catch{return res.sendStatus(400)}
+  if(!event.livemode)return res.sendStatus(400)
+  if(event.type!=="checkout.session.completed")return res.sendStatus(200)
+  const session=event.data.object
+  if(session.metadata?.type!=="credit_topup" || session.payment_status!=="paid")return res.sendStatus(200)
+  if(!session.livemode || session.mode!=="payment" || session.currency!=="usd" || !Number.isInteger(session.amount_total) || session.client_reference_id!==session.metadata.order_id)return res.sendStatus(400)
   try {
-    const user = await requireUser(req, res)
-    if (!user) return
-
-    const customUsdAmount = Number(req.body.customUsdAmount)
-
-    if (!Number.isFinite(customUsdAmount) || customUsdAmount < 1) {
-      return res.status(400).json({ error: "Minimum top-up is $1.00" })
-    }
-
-    if (customUsdAmount > 1000) {
-      return res.status(400).json({ error: "Maximum top-up is $1,000.00" })
-    }
-
-    const usdAmount = Number(customUsdAmount.toFixed(2))
-    const credits = Math.round(usdAmount * 100)
-    const amountCents = Math.round(usdAmount * 100)
-
-    const orderId = `stripe_credit_${user.id}_${Date.now()}`
-
-    const appBase = APP_BASE_URL
-
-    const session = await stripe.checkout.sessions.create({
-      mode: "payment",
-      client_reference_id: orderId,
-      customer_email: user.email || undefined,
-      success_url: `${appBase}/order-history`,
-      cancel_url: `${appBase}/add-credits?stripeTopup=cancelled`,
-      line_items: [
-        {
-          quantity: 1,
-          price_data: {
-            currency: "usd",
-            unit_amount: amountCents,
-            product_data: {
-              name: `${credits} Credits`,
-              description: `$${usdAmount.toFixed(2)} credit top-up`,
-            },
-          },
-        },
-      ],
-      metadata: {
-        type: "credit_topup",
-        user_id: user.id,
-        order_id: orderId,
-        credits: String(credits),
-        usd_amount: String(usdAmount),
-      },
-      payment_intent_data: {
-        metadata: {
-          type: "credit_topup",
-          user_id: user.id,
-          order_id: orderId,
-          credits: String(credits),
-          usd_amount: String(usdAmount),
-        },
-      },
-    })
-
-    const { error } = await supabase.from("credit_topups").insert({
-      user_id: user.id,
-      provider: "stripe",
-      provider_payment_id: session.id,
-      provider_order_id: orderId,
-      package_id: "custom",
-      usd_amount: usdAmount,
-      credits,
-      pay_currency: "usd",
-      price_amount: usdAmount,
-      status: "created",
-    })
-
-    if (error) {
-      return res.status(500).json({
-        error: "Failed to save Stripe top-up",
-        details: error.message,
-      })
-    }
-
-    return res.json({
-      success: true,
-      checkoutUrl: session.url,
-      sessionId: session.id,
-      orderId,
-      credits,
-      usdAmount,
-    })
-  } catch (err) {
-    console.error("stripe create checkout error:", err)
-    return res.status(500).json({
-      error: "Server error",
-      details: String(err),
-    })
-  }
+    const {error}=await supabase.rpc("finalize_stripe_credit_topup",{p_session:session.id,p_order:session.metadata.order_id,p_user:session.metadata.user_id,p_package:session.metadata.package_id,p_cents:session.amount_total})
+    if(error)throw error
+    return res.sendStatus(200)
+  }catch(err){console.error("Stripe fulfillment failed",err.message);return res.sendStatus(500)}
 })
 
-
-
-
-app.post(
-  "/api/stripe/webhook",
-  express.raw({ type: "application/json" }),
-  async (req, res) => {
-    let event
-
-    try {
-      const signature = req.headers["stripe-signature"]
-
-      event = stripe.webhooks.constructEvent(
-        req.body,
-        signature,
-        process.env.STRIPE_WEBHOOK_SECRET
-      )
-    } catch (err) {
-      console.error("Stripe webhook signature failed:", err.message)
-      return res.status(400).send(`Webhook Error: ${err.message}`)
-    }
-
-    try {
-      if (event.type !== "checkout.session.completed") {
-        return res.status(200).send("ignored")
-      }
-
-      const session = event.data.object
-
-      // =========================
-      // Guest product order checkout
-      // =========================
-      if (session.metadata?.type === "guest_product_order") {
-        if (session.payment_status !== "paid") {
-          return res.status(200).send("not paid")
-        }
-
-        const orderId = session.metadata.order_id
-
-        const { data: existing, error: findErr } = await supabase
-          .from("guest_order_payments")
-          .select("*")
-          .eq("provider_order_id", orderId)
-          .eq("provider", "stripe")
-          .single()
-
-        if (findErr || !existing) {
-          return res.status(404).send("guest order not found")
-        }
-
-        const { data: updatedRows, error: updateErr } = await supabase
-          .from("guest_order_payments")
-          .update({
-            status: "finished",
-            paid_at: existing.paid_at || new Date().toISOString(),
-            provider_payment_id: session.id,
-          })
-          .eq("id", existing.id)
-          .neq("status", "finished")
-          .select("*")
-
-        if (updateErr) {
-          return res.status(500).send("failed to update guest order")
-        }
-
-        if (!updatedRows || updatedRows.length === 0) {
-          return res.status(200).send("already processed")
-        }
-
-        const updatedRow = updatedRows[0]
-
-        try {
-          await maybeDispatchGuestMakeWebhook(supabase, updatedRow)
-        } catch (webhookErr) {
-          console.error("guest stripe Make webhook dispatch failed", webhookErr)
-
-          await supabase
-            .from("guest_order_payments")
-            .update({
-              webhook_last_error:
-                webhookErr.message || "Unknown webhook error",
-            })
-            .eq("id", updatedRow.id)
-        }
-
-        return res.status(200).send("guest stripe order processed")
-      }
-
-      // =========================
-      // Logged-in credit top-up checkout
-      // =========================
-      if (session.metadata?.type === "credit_topup") {
-        if (session.payment_status !== "paid") {
-          return res.status(200).send("not paid")
-        }
-
-        const orderId = session.metadata?.order_id
-        const userId = session.metadata?.user_id
-        const credits = Number(session.metadata?.credits || 0)
-
-        if (!orderId || !userId || !Number.isFinite(credits) || credits <= 0) {
-          return res.status(400).send("missing metadata")
-        }
-
-        const { data: existing, error: findErr } = await supabase
-          .from("credit_topups")
-          .select("*")
-          .eq("provider_order_id", orderId)
-          .eq("provider", "stripe")
-          .single()
-
-        if (findErr || !existing) {
-          return res.status(404).send("topup not found")
-        }
-
-        if (existing.status === "finished") {
-          return res.status(200).send("already processed")
-        }
-
-        const { data: wallet, error: walletErr } = await supabase
-          .from("wallets")
-          .select("credit_balance")
-          .eq("user_id", userId)
-          .single()
-
-        if (walletErr || !wallet) {
-          return res.status(500).send("wallet not found")
-        }
-
-        const newBalance =
-          Number(wallet.credit_balance || 0) +
-          Number(existing.credits || credits)
-
-        const { error: updateWalletErr } = await supabase
-          .from("wallets")
-          .update({ credit_balance: newBalance })
-          .eq("user_id", userId)
-
-        if (updateWalletErr) {
-          return res.status(500).send("wallet update failed")
-        }
-
-        await supabase
-          .from("credit_topups")
-          .update({
-            status: "finished",
-            paid_at: existing.paid_at || new Date().toISOString(),
-            provider_payment_id: session.id,
-          })
-          .eq("id", existing.id)
-
-        await supabase.from("credit_transactions").insert({
-          user_id: userId,
-          amount: Number(existing.credits || credits),
-          type: "stripe_topup",
-        })
-
-        await supabase.from("orders").insert({
-          user_id: userId,
-          product_name: `Credits top-up (Stripe)`,
-          amount: Number(existing.credits || credits),
-          status: "paid",
-        })
-
-        return res.status(200).send("credit topup processed")
-      }
-
-      return res.status(200).send("unknown checkout type")
-    } catch (err) {
-      console.error("stripe webhook fatal error:", err)
-      return res.status(500).send(String(err))
-    }
-  }
-)
 
 
 
