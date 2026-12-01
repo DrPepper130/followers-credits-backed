@@ -1302,12 +1302,33 @@ app.get("/api/sandbox/status", async (req, res) => {
 })
 const livePrices = {credits_500: process.env.STRIPE_PRICE_5, credits_1000: process.env.STRIPE_PRICE_10, credits_10000: process.env.STRIPE_PRICE_100}
 // Live checkout intentionally unavailable pending correctly identified merchant configuration and fulfillment review.
-const liveEnabled = false
+const liveEnabled = Boolean(stripe && process.env.STRIPE_LIVE_ENABLED === "true" && process.env.SHARED_SANDBOX_ENABLED !== "true" && process.env.STRIPE_WEBHOOK_SECRET?.startsWith("whsec_") && /^acct_[A-Za-z0-9]+$/.test(process.env.AUTOBOTS_STRIPE_ACCOUNT_ID || "") && Object.values(livePrices).every(v => /^price_/.test(v || "")))
 app.get("/api/wallet/packages", (_req, res) => res.json({packages: CREDIT_PACKAGE_CATALOG.map(p => ({id: p.publicId, name: p.name, usd: p.usd})), cardPaymentsAvailable: liveEnabled, sandboxAvailable: sandboxEnabled}))
 // Card checkout is limited to the disclosed credit packages. No guest card checkout.
 app.post("/api/stripe/create-guest-order-checkout", (_req,res) => res.status(503).json({error:"Sign in and purchase credits to pay by card."}))
-app.post("/api/stripe/create-credit-checkout", (_req,res) => {
-  return res.status(503).json({error:"Card payments unavailable"})
+app.post("/api/stripe/create-credit-checkout", async (req,res) => {
+  if (!liveEnabled) return res.status(503).json({error:"Card payments unavailable"})
+  const user = await requireUser(req,res); if (!user) return
+  const aliases = {wallet_silver:"credits_500",wallet_gold:"credits_1000",wallet_sponsor:"credits_10000"}
+  const pkg = CREDIT_PACKAGE_CATALOG.find(p => p.id === (aliases[req.body?.packageId] || req.body?.packageId))
+  if (!pkg) return res.status(400).json({error:"Invalid package"})
+  let session;
+  try {
+    const account = await stripe.accounts.retrieve()
+    if (account.id !== process.env.AUTOBOTS_STRIPE_ACCOUNT_ID || account.charges_enabled !== true) return res.status(503).json({error:"Merchant configuration unavailable"})
+    const price = await stripe.prices.retrieve(livePrices[pkg.id],{expand:["product"]})
+    if (price.livemode !== true || !price.active || price.type !== "one_time" || price.currency !== "usd" || price.unit_amount !== pkg.credits || !price.product?.active || price.product.name !== `AutoBotsSales ${pkg.credits} Credits`) return res.status(503).json({error:"Credit product configuration mismatch"})
+    const orderId = crypto.randomUUID()
+    session = await stripe.checkout.sessions.create({mode:"payment",payment_method_types:["card"],line_items:[{price:price.id,quantity:1}],client_reference_id:orderId,success_url:"https://autobotssales.com/add-credits?stripeSession={CHECKOUT_SESSION_ID}",cancel_url:"https://autobotssales.com/add-credits",metadata:{type:"credit_topup",user_id:user.id,package_id:pkg.id,order_id:orderId}},{idempotencyKey:orderId})
+    if (session.livemode !== true || new URL(session.url).origin !== "https://checkout.stripe.com") throw Error("Invalid session")
+    const {error} = await supabase.from("credit_topups").insert({user_id:user.id,provider:"stripe",provider_payment_id:session.id,provider_order_id:orderId,package_id:pkg.id,usd_amount:pkg.usd,credits:pkg.credits,pay_currency:"usd",price_amount:pkg.usd,status:"created"})
+    if (error) throw error
+    return res.json({checkoutUrl:session.url})
+  } catch(err) {
+    if(session?.id) { try { await stripe.checkout.sessions.expire(session.id) } catch {} }
+    console.error("AutoBotsSales checkout failed",err?.code || "request_failed")
+    return res.status(502).json({error:"Unable to create payment"})
+  }
 })
 app.get("/api/stripe/status", async(req,res)=>{
   const user=await requireUser(req,res); if(!user)return
@@ -1325,6 +1346,12 @@ app.post("/api/stripe/webhook",express.raw({type:"application/json"}),async(req,
   if(session.metadata?.type!=="credit_topup" || session.payment_status!=="paid")return res.sendStatus(200)
   if(!session.livemode || session.mode!=="payment" || session.currency!=="usd" || !Number.isInteger(session.amount_total) || session.client_reference_id!==session.metadata.order_id)return res.sendStatus(400)
   try {
+    const account=await stripe.accounts.retrieve()
+    if(account.id!==process.env.AUTOBOTS_STRIPE_ACCOUNT_ID)return res.sendStatus(503)
+    const current=await stripe.checkout.sessions.retrieve(session.id)
+    const pkg=CREDIT_PACKAGE_CATALOG.find(p=>p.id===session.metadata.package_id)
+    const lines=await stripe.checkout.sessions.listLineItems(session.id,{limit:2})
+    if(!pkg || current.livemode!==true || current.status!=="complete" || current.payment_status!=="paid" || current.amount_total!==pkg.credits || current.amount_subtotal!==pkg.credits || current.currency!=="usd" || current.client_reference_id!==session.client_reference_id || current.metadata?.user_id!==session.metadata.user_id || current.metadata?.order_id!==session.metadata.order_id || current.metadata?.package_id!==pkg.id || current.metadata?.type!=="credit_topup" || lines.has_more || lines.data.length!==1 || lines.data[0].quantity!==1 || lines.data[0].amount_total!==pkg.credits)return res.sendStatus(400)
     const {error}=await supabase.rpc("finalize_stripe_credit_topup",{p_session:session.id,p_order:session.metadata.order_id,p_user:session.metadata.user_id,p_package:session.metadata.package_id,p_cents:session.amount_total})
     if(error)throw error
     return res.sendStatus(200)
