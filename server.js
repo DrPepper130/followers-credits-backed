@@ -1,3 +1,4 @@
+import { createRequire as createSandboxRequire } from "node:module";
 import express from "express"
 import crypto from "crypto"
 import cors from "cors"
@@ -73,6 +74,41 @@ async function requireUser(req, res) {
 
 
 
+
+const requireSandbox = createSandboxRequire(import.meta.url);
+
+// Independent sandbox integration (test only).
+const independentSandbox = (() => {
+const bridge = (() => {
+const crypto=requireSandbox('node:crypto');
+function mac(secret, purpose, timestamp, body){return crypto.createHmac('sha256',secret).update(JSON.stringify([purpose,timestamp,body])).digest('hex');}
+function headers(secret,purpose,body){const timestamp=String(Date.now());return {'Content-Type':'application/json','X-Bridge-Time':timestamp,'X-Bridge-Signature':mac(secret,purpose,timestamp,body)};}
+function verify(req,secret,purpose){const t=req.get('X-Bridge-Time'),s=req.get('X-Bridge-Signature');if(!/^\d{13}$/.test(t||'')||Math.abs(Date.now()-Number(t))>300000||! /^[a-f0-9]{64}$/.test(s||''))return false;return crypto.timingSafeEqual(Buffer.from(s,'hex'),Buffer.from(mac(secret,purpose,t,req.body),'hex'));}
+function origin(value){try{const u=new URL(value);return u.protocol==='https:'&&u.href===u.origin+'/'?u.origin:null;}catch{return null;}}
+return {headers,verify,origin};
+
+})();
+'use strict';
+const crypto=requireSandbox('node:crypto');
+
+// Sandbox only. No database writes; restart clears simulated orders.
+function mount(app,requireUser,env=process.env){
+ const base=bridge.origin(env.SHARED_SANDBOX_BASE_URL), secret=env.SHARED_BRIDGE_SECRET;
+ const testers=new Set(String(env.SHARED_SANDBOX_TEST_USER_IDS||'').split(',').map(s=>s.trim()).filter(Boolean));
+ const enabled=Boolean(base&&secret?.length>=32&&testers.size&&env.SHARED_SANDBOX_ENABLED==='true'&&env.STRIPE_LIVE_ENABLED==='false');
+ const orders=new Map(); const prefix='/api/bridge-sandbox';
+ const packages=['credits_500','credits_1000','credits_10000'];
+ const guard=(req,res,next)=>enabled?next():res.sendStatus(503);
+ app.get(prefix+'/packages',async(req,res)=>{try{if(!enabled)return res.json({sandboxAvailable:false,cardPaymentsAvailable:false});const r=await fetch(base+'/api/shared-sandbox/packages',{signal:AbortSignal.timeout(10000)});if(!r.ok)throw Error();const d=await r.json();return res.json({sandboxAvailable:d.sandboxAvailable===true,cardPaymentsAvailable:false,packages:d.packages});}catch{return res.status(503).json({sandboxAvailable:false,cardPaymentsAvailable:false});}});
+ app.post(prefix+'/checkout',guard,async(req,res)=>{try{const u=await requireUser(req,res);if(!u)return;if(!testers.has(u.id))return res.sendStatus(403);const packageId=req.body?.packageId;if(!packages.includes(packageId))return res.sendStatus(400);if(orders.size>=1000)return res.sendStatus(503);const orderId='test_'+crypto.randomUUID(),body={orderId,userId:u.id,packageId};const order={...body,cents:Number(packageId.slice(8)),paid:false};orders.set(orderId,order);const r=await fetch(base+'/api/shared-sandbox/checkout',{method:'POST',headers:bridge.headers(secret,'create',body),body:JSON.stringify(body),signal:AbortSignal.timeout(20000)});if(!r.ok)throw Error();const d=await r.json();const url=new URL(d.checkoutUrl);if(url.origin!==base||url.pathname!=='/api/shared-sandbox/launch'||!d.sessionId?.startsWith('cs_test_'))throw Error();order.sessionId=d.sessionId;return res.json({checkoutUrl:url.href});}catch{return res.status(502).json({error:'Sandbox checkout failed'});}});
+ app.post(prefix+'/notify',guard,(req,res)=>{if(!bridge.verify(req,secret,'notify'))return res.sendStatus(403);const b=req.body,o=orders.get(b.orderId);if(!o||!o.sessionId||b.test!==true||b.sessionId!==o.sessionId||b.userId!==o.userId||b.packageId!==o.packageId||b.cents!==o.cents)return res.sendStatus(409);o.paid=true;return res.json({received:true,simulated:true});});
+ app.get(prefix+'/status',guard,async(req,res)=>{try{const u=await requireUser(req,res);if(!u)return;if(!testers.has(u.id))return res.sendStatus(403);const o=[...orders.values()].find(x=>x.sessionId===req.query.session&&x.userId===u.id);if(!o)return res.sendStatus(404);return res.json({paid:o.paid,testCredits:o.paid?o.cents:0});}catch{return res.sendStatus(500);}});
+}
+return {mount};
+
+})();
+
+independentSandbox.mount(app, requireUser);
 
 async function requireAdmin(req, res) {
   const user = await requireUser(req, res)
@@ -1212,13 +1248,13 @@ app.post("/api/sandbox/checkout", async (req, res) => {
   if (!pkg || !sandboxPrices[pkg.id]) return res.status(400).json({error: "Package not configured"})
   try {
     const price = await sandboxStripe.prices.retrieve(sandboxPrices[pkg.id], {expand: ["product"]})
-    if (price.livemode || !price.active || price.type !== "one_time" || price.currency !== "usd" || price.unit_amount !== pkg.usd * 100 || !price.product?.active || price.product.name !== `Silver`) {
+    if (price.livemode || !price.active || price.type !== "one_time" || price.currency !== "usd" || price.unit_amount !== pkg.usd * 100 || !price.product?.active || price.product.name !== `AutoBotsSales ${pkg.credits} Test Credits`) {
       return res.status(400).json({error: "Test price or product does not match the package"})
     }
     const session = await sandboxStripe.checkout.sessions.create({
       mode: "payment", line_items: [{price: price.id, quantity: 1}], payment_method_types: ["card"],
-      success_url: `https://telehub.to`,
-      cancel_url: `https://telehub.to`, metadata: {type: "sandbox_silver", user_id: user.id, package_id: pkg.id}
+      success_url: `https://autobotssales.com/add-credits?sandboxSession={CHECKOUT_SESSION_ID}`,
+      cancel_url: `https://autobotssales.com/add-credits`, metadata: {type: "sandbox_credit_test", user_id: user.id, package_id: pkg.id}
     })
     sandboxSessions.set(session.id, {userId: user.id, pkg, paid: false})
     return res.json({checkoutUrl: session.url})
@@ -1234,7 +1270,7 @@ app.post("/api/sandbox/webhook", express.raw({type: "application/json"}), (req, 
   const session = event.data.object
   const row = sandboxSessions.get(session.id)
   if (!row) return res.sendStatus(404)
-  if (session.livemode || session.payment_status !== "paid" || session.currency !== "usd" || session.amount_total !== row.pkg.usd * 100 || session.metadata?.type !== "sandbox_silver" || session.metadata?.user_id !== row.userId || session.metadata?.package_id !== row.pkg.id) return res.sendStatus(400)
+  if (session.livemode || session.payment_status !== "paid" || session.currency !== "usd" || session.amount_total !== row.pkg.usd * 100 || session.metadata?.type !== "sandbox_credit_test" || session.metadata?.user_id !== row.userId || session.metadata?.package_id !== row.pkg.id) return res.sendStatus(400)
   row.paid = true // idempotent, isolated from real wallets
   return res.sendStatus(200)
 })
@@ -1246,39 +1282,13 @@ app.get("/api/sandbox/status", async (req, res) => {
   return res.json({paid: row.paid, testCredits: row.paid ? row.pkg.credits : 0})
 })
 const livePrices = {credits_500: process.env.STRIPE_PRICE_5, credits_1000: process.env.STRIPE_PRICE_10, credits_10000: process.env.STRIPE_PRICE_100}
-const liveEnabled = Boolean(stripe && process.env.STRIPE_LIVE_ENABLED === "true" && process.env.STRIPE_WEBHOOK_SECRET && Object.values(livePrices).every(v => /^price_/.test(v || "")))
+// Live checkout intentionally unavailable pending correctly identified merchant configuration and fulfillment review.
+const liveEnabled = false
 app.get("/api/wallet/packages", (_req, res) => res.json({packages: CREDIT_PACKAGE_CATALOG.map(p => ({id: p.publicId, name: p.name, usd: p.usd})), cardPaymentsAvailable: liveEnabled, sandboxAvailable: sandboxEnabled}))
 // Card checkout is limited to the disclosed credit packages. No guest card checkout.
 app.post("/api/stripe/create-guest-order-checkout", (_req,res) => res.status(503).json({error:"Sign in and purchase credits to pay by card."}))
-app.post("/api/stripe/create-credit-checkout", async (req,res) => {
-  if (!liveEnabled) return res.status(503).json({error:"Card payments unavailable"})
-  const user = await requireUser(req,res); if (!user) return
-  const pkg = CREDIT_PACKAGE_CATALOG.find(p => p.id === req.body?.packageId || p.publicId === req.body?.packageId)
-  if (!pkg) return res.status(400).json({error:"Invalid package"})
-  let session
-  try {
-    const price = await stripe.prices.retrieve(livePrices[pkg.id], {expand:["product"]})
-if (
-    !price.livemode ||
-    !price.active ||
-    price.type !== "one_time" ||
-    price.currency !== "usd" ||
-    price.unit_amount !== pkg.usd * 100 ||
-    !price.product?.active ||
-    price.product.name !== pkg.name
-) {
-    return res.status(503).json({
-        error: "Package configuration mismatch"
-    });
-}
-
-const orderId = `stripe_credit_${crypto.randomUUID()}`;
-    const metadata = {type:"listing_Placement",user_id:user.id,order_id:orderId,package_id:pkg.id}
-    session = await stripe.checkout.sessions.create({mode:"payment",payment_method_types:["card"],client_reference_id:orderId,customer_email:user.email || undefined,line_items:[{price:price.id,quantity:1}],success_url:`https://telehub.to`,cancel_url:`https://telehub.to`,metadata,payment_intent_data:{metadata}})
-    const {error} = await supabase.from("listing_Placement").insert({user_id:user.id,provider:"stripe",provider_payment_id:session.id,provider_order_id:orderId,package_id:pkg.id,usd_amount:pkg.usd,credits:pkg.credits,pay_currency:"usd",price_amount:pkg.usd,status:"created"})
-    if(error) throw error
-    return res.json({checkoutUrl:session.url,orderId})
-  } catch(err) { if(session) await stripe.checkout.sessions.expire(session.id).catch(()=>{}); console.error("Card checkout failed",err.message); return res.status(500).json({error:"Unable to create card checkout"}) }
+app.post("/api/stripe/create-credit-checkout", (_req,res) => {
+  return res.status(503).json({error:"Card payments unavailable"})
 })
 app.get("/api/stripe/status", async(req,res)=>{
   const user=await requireUser(req,res); if(!user)return
