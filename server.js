@@ -100,7 +100,26 @@ function mount(app,requireUser,env=process.env){
  const packages=['credits_500','credits_1000','credits_10000'];
  const guard=(req,res,next)=>enabled?next():res.sendStatus(503);
  app.get(prefix+'/packages',async(req,res)=>{try{if(!enabled)return res.json({sandboxAvailable:false,cardPaymentsAvailable:false});const r=await fetch(base+'/api/shared-sandbox/packages',{signal:AbortSignal.timeout(10000)});if(!r.ok)throw Error();const d=await r.json();return res.json({sandboxAvailable:d.sandboxAvailable===true,cardPaymentsAvailable:false,packages:d.packages});}catch{return res.status(503).json({sandboxAvailable:false,cardPaymentsAvailable:false});}});
- app.post(prefix+'/checkout',guard,async(req,res)=>{try{const u=await requireUser(req,res);if(!u)return;if(!testers.has(u.id))return res.sendStatus(403);const packageId=req.body?.packageId;if(!packages.includes(packageId))return res.sendStatus(400);if(orders.size>=1000)return res.sendStatus(503);const orderId='test_'+crypto.randomUUID(),body={orderId,userId:u.id,packageId};const order={...body,cents:Number(packageId.slice(8)),paid:false};orders.set(orderId,order);const r=await fetch(base+'/api/shared-sandbox/checkout',{method:'POST',headers:bridge.headers(secret,'create',body),body:JSON.stringify(body),signal:AbortSignal.timeout(20000)});if(!r.ok)throw Error();const d=await r.json();const url=new URL(d.checkoutUrl);if(url.origin!==base||url.pathname!=='/api/shared-sandbox/launch'||!d.sessionId?.startsWith('cs_test_'))throw Error();order.sessionId=d.sessionId;return res.json({checkoutUrl:url.href});}catch{return res.status(502).json({error:'Sandbox checkout failed'});}});
+ app.post(prefix+'/checkout',guard,async(req,res)=>{
+  let stage='authenticate';
+  try {
+   const u=await requireUser(req,res);
+   if(!u){console.warn('[bridge sandbox] authentication rejected');return;}
+   if(!testers.has(u.id)){console.warn('[bridge sandbox] test account not allowlisted');return res.sendStatus(403);}
+   const packageId=req.body?.packageId;
+   if(!packages.includes(packageId)){console.warn('[bridge sandbox] invalid package');return res.sendStatus(400);}
+   if(orders.size>=1000){console.warn('[bridge sandbox] test order limit reached');return res.sendStatus(503);}
+   const orderId='test_'+crypto.randomUUID(),body={orderId,userId:u.id,packageId};
+   const order={...body,cents:Number(packageId.slice(8)),paid:false};orders.set(orderId,order);
+   stage='upstream_request';console.info('[bridge sandbox] authenticated; requesting test checkout', {orderId,packageId});
+   const r=await fetch(base+'/api/shared-sandbox/checkout',{method:'POST',headers:bridge.headers(secret,'create',body),body:JSON.stringify(body),signal:AbortSignal.timeout(20000)});
+   console.info('[bridge sandbox] upstream response',{orderId,status:r.status});
+   if(!r.ok)throw Error();
+   stage='upstream_response';const d=await r.json();const url=new URL(d.checkoutUrl);
+   if(url.origin!==base||url.pathname!=='/api/shared-sandbox/launch'||!d.sessionId?.startsWith('cs_test_'))throw Error();
+   order.sessionId=d.sessionId;console.info('[bridge sandbox] checkout created',{orderId});return res.json({checkoutUrl:url.href});
+  }catch(e){console.error('[bridge sandbox] checkout failed',{stage,timeout:e?.name==='TimeoutError'});return res.status(502).json({error:'Sandbox checkout failed'});}
+ });
  app.post(prefix+'/notify',guard,(req,res)=>{if(!bridge.verify(req,secret,'notify'))return res.sendStatus(403);const b=req.body,o=orders.get(b.orderId);if(!o||!o.sessionId||b.test!==true||b.sessionId!==o.sessionId||b.userId!==o.userId||b.packageId!==o.packageId||b.cents!==o.cents)return res.sendStatus(409);o.paid=true;return res.json({received:true,simulated:true});});
  app.get(prefix+'/status',guard,async(req,res)=>{try{const u=await requireUser(req,res);if(!u)return;if(!testers.has(u.id))return res.sendStatus(403);const o=[...orders.values()].find(x=>x.sessionId===req.query.session&&x.userId===u.id);if(!o)return res.sendStatus(404);return res.json({paid:o.paid,testCredits:o.paid?o.cents:0});}catch{return res.sendStatus(500);}});
 }
