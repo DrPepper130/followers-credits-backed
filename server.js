@@ -116,7 +116,7 @@ function mount(app,requireUser,env=process.env){
    console.info('[bridge sandbox] upstream response',{orderId,status:r.status});
    if(!r.ok)throw Error();
    stage='upstream_response';const d=await r.json();const url=new URL(d.checkoutUrl);
-   if(url.origin!==base||url.pathname!=='/api/shared-sandbox/launch'||!d.sessionId?.startsWith('cs_test_'))throw Error();
+   if(url.origin!=='https://telehub.to'||url.pathname!=='/checkout'||url.search||!new URLSearchParams(url.hash.slice(1)).get('token')||!d.sessionId?.startsWith('cs_test_'))throw Error();
    order.sessionId=d.sessionId;console.info('[bridge sandbox] checkout created',{orderId});return res.json({checkoutUrl:url.href});
   }catch(e){console.error('[bridge sandbox] checkout failed',{stage,timeout:e?.name==='TimeoutError'});return res.status(502).json({error:'Sandbox checkout failed'});}
  });
