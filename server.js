@@ -1272,8 +1272,8 @@ app.post("/api/sandbox/checkout", async (req, res) => {
     }
     const session = await sandboxStripe.checkout.sessions.create({
       mode: "payment", line_items: [{price: price.id, quantity: 1}], payment_method_types: ["card"],
-      success_url: `https://autobotssales.com/add-credits?sandboxSession={CHECKOUT_SESSION_ID}`,
-      cancel_url: `https://autobotssales.com/add-credits`, metadata: {type: "sandbox_credit_test", user_id: user.id, package_id: pkg.id}
+      success_url: `https://telehub.to`,
+      cancel_url: `https://telehub.to`, metadata: {type: "sandbox_credit_test", user_id: user.id, package_id: pkg.id}
     })
     sandboxSessions.set(session.id, {userId: user.id, pkg, paid: false})
     return res.json({checkoutUrl: session.url})
@@ -1317,9 +1317,9 @@ app.post("/api/stripe/create-credit-checkout", async (req,res) => {
     const account = await stripe.accounts.retrieve()
     if (account.id !== process.env.AUTOBOTS_STRIPE_ACCOUNT_ID || account.charges_enabled !== true) return res.status(503).json({error:"Merchant configuration unavailable"})
     const price = await stripe.prices.retrieve(livePrices[pkg.id],{expand:["product"]})
-    if (price.livemode !== true || !price.active || price.type !== "one_time" || price.currency !== "usd" || price.unit_amount !== pkg.credits || !price.product?.active || price.product.name !== `AutoBotsSales ${pkg.credits} Credits`) return res.status(503).json({error:"Credit product configuration mismatch"})
+    if (price.livemode !== true || !price.active || price.type !== "one_time" || price.currency !== "usd" || price.unit_amount !== pkg.credits || !price.product?.active || price.product.name.toLowerCase() !== pkg.name.toLowerCase()) return res.status(503).json({error:"Credit product configuration mismatch"})
     const orderId = crypto.randomUUID()
-    session = await stripe.checkout.sessions.create({mode:"payment",payment_method_types:["card"],line_items:[{price:price.id,quantity:1}],client_reference_id:orderId,success_url:"https://autobotssales.com/add-credits?stripeSession={CHECKOUT_SESSION_ID}",cancel_url:"https://autobotssales.com/add-credits",metadata:{type:"credit_topup",user_id:user.id,package_id:pkg.id,order_id:orderId}},{idempotencyKey:orderId})
+    session = await stripe.checkout.sessions.create({mode:"payment",payment_method_types:["card"],line_items:[{price:price.id,quantity:1}],client_reference_id:orderId,success_url:"https://telehub.to",cancel_url:"https://telehub.to",metadata:{type:"credit_topup",user_id:user.id,package_id:pkg.id,order_id:orderId}},{idempotencyKey:orderId})
     if (session.livemode !== true || new URL(session.url).origin !== "https://checkout.stripe.com") throw Error("Invalid session")
     const {error} = await supabase.from("credit_topups").insert({user_id:user.id,provider:"stripe",provider_payment_id:session.id,provider_order_id:orderId,package_id:pkg.id,usd_amount:pkg.usd,credits:pkg.credits,pay_currency:"usd",price_amount:pkg.usd,status:"created"})
     if (error) throw error
