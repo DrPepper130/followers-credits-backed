@@ -97,7 +97,7 @@ function mount(app,requireUser,env=process.env){
  const testers=new Set(String(env.SHARED_SANDBOX_TEST_USER_IDS||'').split(',').map(s=>s.trim()).filter(Boolean));
  const enabled=Boolean(base&&secret?.length>=32&&testers.size&&env.SHARED_SANDBOX_ENABLED==='true'&&env.STRIPE_LIVE_ENABLED==='false');
  const orders=new Map(); const prefix='/api/bridge-sandbox';
- const packages=['credits_500','credits_1000','credits_10000'];
+ const packages=new Map([['wallet_silver',500],['wallet_gold',1000],['wallet_sponsor',10000]]); const legacyIds=new Map([['credits_500','wallet_silver'],['credits_1000','wallet_gold'],['credits_10000','wallet_sponsor']]);
  const guard=(req,res,next)=>enabled?next():res.sendStatus(503);
  app.get(prefix+'/packages',async(req,res)=>{try{if(!enabled)return res.json({sandboxAvailable:false,cardPaymentsAvailable:false});const r=await fetch(base+'/api/shared-sandbox/packages',{signal:AbortSignal.timeout(10000)});if(!r.ok)throw Error();const d=await r.json();return res.json({sandboxAvailable:d.sandboxAvailable===true,cardPaymentsAvailable:false,packages:d.packages});}catch{return res.status(503).json({sandboxAvailable:false,cardPaymentsAvailable:false});}});
  app.post(prefix+'/checkout',guard,async(req,res)=>{
@@ -106,11 +106,11 @@ function mount(app,requireUser,env=process.env){
    const u=await requireUser(req,res);
    if(!u){console.warn('[bridge sandbox] authentication rejected');return;}
    if(!testers.has(u.id)){console.warn('[bridge sandbox] test account not allowlisted');return res.sendStatus(403);}
-   const packageId=req.body?.packageId;
-   if(!packages.includes(packageId)){console.warn('[bridge sandbox] invalid package');return res.sendStatus(400);}
+   const requestedId=req.body?.packageId; const packageId=legacyIds.get(requestedId) || requestedId;
+   if(!packages.has(packageId)){console.warn('[bridge sandbox] invalid package');return res.sendStatus(400);}
    if(orders.size>=1000){console.warn('[bridge sandbox] test order limit reached');return res.sendStatus(503);}
    const orderId='test_'+crypto.randomUUID(),body={orderId,userId:u.id,packageId};
-   const order={...body,cents:Number(packageId.slice(8)),paid:false};orders.set(orderId,order);
+   const order={...body,cents:packages.get(packageId),paid:false};orders.set(orderId,order);
    stage='upstream_request';console.info('[bridge sandbox] authenticated; requesting test checkout', {orderId,packageId});
    const r=await fetch(base+'/api/shared-sandbox/checkout',{method:'POST',headers:bridge.headers(secret,'create',body),body:JSON.stringify(body),signal:AbortSignal.timeout(20000)});
    console.info('[bridge sandbox] upstream response',{orderId,status:r.status});
