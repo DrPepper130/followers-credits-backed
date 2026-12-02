@@ -8,6 +8,7 @@ import Stripe from "stripe"
 const liveKey = process.env.STRIPE_SECRET_KEY || ""
 const stripe = /^(sk|rk)_live_/.test(liveKey) ? new Stripe(liveKey) : null
 
+app.use("/api/shared-live/summary", cors({origin: "https://telehub.to", methods: ["POST", "OPTIONS"], allowedHeaders: ["Content-Type"]}))
 app.use(cors({
   origin: "*",
   methods: ["GET", "POST", "OPTIONS"],
@@ -1301,65 +1302,158 @@ app.get("/api/sandbox/status", async (req, res) => {
   return res.json({paid: row.paid, testCredits: row.paid ? row.pkg.credits : 0})
 })
 const livePrices = {credits_500: process.env.STRIPE_PRICE_5, credits_1000: process.env.STRIPE_PRICE_10, credits_10000: process.env.STRIPE_PRICE_100}
-// Live checkout intentionally unavailable pending correctly identified merchant configuration and fulfillment review.
-const liveEnabled = Boolean(stripe && process.env.STRIPE_LIVE_ENABLED === "true" && process.env.SHARED_SANDBOX_ENABLED !== "true" && process.env.STRIPE_WEBHOOK_SECRET?.startsWith("whsec_") && /^acct_[A-Za-z0-9]+$/.test(process.env.AUTOBOTS_STRIPE_ACCOUNT_ID || "") && Object.values(livePrices).every(v => /^price_/.test(v || "")))
+const liveTokenSecret = process.env.SHARED_LIVE_TOKEN_SECRET || ""
+const liveEnabled = Boolean(stripe && process.env.STRIPE_LIVE_ENABLED === "true" && process.env.SHARED_SANDBOX_ENABLED !== "true" && process.env.STRIPE_SANDBOX_ENABLED !== "true" && process.env.STRIPE_WEBHOOK_SECRET?.startsWith("whsec_") && /^acct_[A-Za-z0-9]+$/.test(process.env.AUTOBOTS_STRIPE_ACCOUNT_ID || "") && liveTokenSecret.length >= 32 && liveTokenSecret !== process.env.SHARED_SANDBOX_TOKEN_SECRET && liveTokenSecret !== process.env.SHARED_BRIDGE_SECRET && Object.values(livePrices).every(v => /^price_[A-Za-z0-9]+$/.test(v || "")) && new Set(Object.values(livePrices)).size === 3)
+const liveCheckoutPage = "https://telehub.to/checkout"
+const liveReturnPage = "https://autobotssales.com/add-credits"
+function liveTokenMac(payload, secret) {
+  return crypto.createHmac("sha256", secret).update("autobots-live-checkout-v1." + payload).digest("hex")
+}
+function makeLiveToken(sessionId, secret, now = Date.now()) {
+  const payload = Buffer.from(JSON.stringify({aud:"autobots-live-checkout", id:sessionId, exp:now+300000})).toString("base64url")
+  return payload + "." + liveTokenMac(payload, secret)
+}
+function readLiveToken(token, secret, now = Date.now()) {
+  if (typeof token !== "string" || token.length > 2048 || secret.length < 32) return null
+  try {
+    const parts = token.split(".")
+    if (parts.length !== 2 || !/^[A-Za-z0-9_-]+$/.test(parts[0]) || !/^[a-f0-9]{64}$/.test(parts[1])) return null
+    if (!crypto.timingSafeEqual(Buffer.from(parts[1], "hex"), Buffer.from(liveTokenMac(parts[0], secret), "hex"))) return null
+    const v = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8"))
+    return v.aud === "autobots-live-checkout" && /^cs_live_[A-Za-z0-9_]+$/.test(v.id) && Number.isSafeInteger(v.exp) && v.exp > now && v.exp <= now+300000 ? v.id : null
+  } catch { return null }
+}
+function stripeHostedUrl(value) {
+  try { const u = new URL(value); return u.origin === "https://checkout.stripe.com" && !u.username && !u.password ? u.href : null } catch { return null }
+}
+function livePriceMatches(price, pkg) {
+  return Boolean(price && price.id === livePrices[pkg.id] && price.livemode === true && price.active === true && price.type === "one_time" && price.currency === "usd" && price.unit_amount === pkg.credits && price.product?.active === true && price.product.livemode === true && typeof price.product.id === "string" && typeof price.product.name === "string" && price.product.name.toLowerCase() === pkg.name.toLowerCase())
+}
+async function verifyLiveMerchant(requireCharges = false) {
+  const account = await stripe.accounts.retrieve()
+  if (account.id !== process.env.AUTOBOTS_STRIPE_ACCOUNT_ID || (requireCharges && account.charges_enabled !== true)) throw Error("Merchant account mismatch or unavailable")
+  return account
+}
+async function loadLiveTopup(id) {
+  const {data,error} = await supabase.from("credit_topups").select("*").eq("provider","stripe").eq("provider_payment_id",id).maybeSingle()
+  if (error) throw error
+  return data
+}
+function liveSessionMatches(s, row, pkg) {
+  return Boolean(s && row && pkg && s.id === row.provider_payment_id && s.livemode === true && s.mode === "payment" && s.currency === "usd" && s.amount_total === pkg.credits && s.amount_subtotal === pkg.credits && s.client_reference_id === row.provider_order_id && s.metadata?.type === "credit_topup" && s.metadata?.order_id === row.provider_order_id && s.metadata?.user_id === row.user_id && s.metadata?.package_id === pkg.id && row.package_id === pkg.id && Number(row.credits) === pkg.credits && Number(row.usd_amount) === pkg.usd && row.pay_currency === "usd" && row.provider === "stripe")
+}
+async function verifiedLiveOrder(id) {
+  const row = await loadLiveTopup(id)
+  if (!row) return null
+  const pkg = CREDIT_PACKAGE_CATALOG.find(p => p.id === row.package_id)
+  const session = await stripe.checkout.sessions.retrieve(id)
+  if (!liveSessionMatches(session,row,pkg)) return null
+  const lines = await stripe.checkout.sessions.listLineItems(id,{limit:2})
+  const line = lines.data[0]
+  if (lines.has_more || lines.data.length !== 1 || line.quantity !== 1 || line.amount_total !== pkg.credits || line.amount_subtotal !== pkg.credits || line.currency !== "usd" || line.price?.id !== livePrices[pkg.id]) return null
+  const price = await stripe.prices.retrieve(livePrices[pkg.id],{expand:["product"]})
+  // Check current product identity, including the product attached to the purchased line.
+  if (!livePriceMatches(price,pkg) || (typeof line.price.product === "string" ? line.price.product : line.price.product?.id) !== price.product.id) return null
+  return {row,pkg,session}
+}
 app.get("/api/wallet/packages", (_req, res) => res.json({packages: CREDIT_PACKAGE_CATALOG.map(p => ({id: p.publicId, name: p.name, usd: p.usd})), cardPaymentsAvailable: liveEnabled, sandboxAvailable: sandboxEnabled}))
-// Card checkout is limited to the disclosed credit packages. No guest card checkout.
 app.post("/api/stripe/create-guest-order-checkout", (_req,res) => res.status(503).json({error:"Sign in and purchase credits to pay by card."}))
 app.post("/api/stripe/create-credit-checkout", async (req,res) => {
+  res.set("Cache-Control","no-store")
   if (!liveEnabled) return res.status(503).json({error:"Card payments unavailable"})
   const user = await requireUser(req,res); if (!user) return
   const aliases = {wallet_silver:"credits_500",wallet_gold:"credits_1000",wallet_sponsor:"credits_10000"}
-  const pkg = CREDIT_PACKAGE_CATALOG.find(p => p.id === (aliases[req.body?.packageId] || req.body?.packageId))
+  const requested = req.body?.packageId
+  const pkg = typeof requested === "string" && CREDIT_PACKAGE_CATALOG.find(p => p.id === (Object.hasOwn(aliases,requested) ? aliases[requested] : requested))
   if (!pkg) return res.status(400).json({error:"Invalid package"})
   let session;
   try {
-    const account = await stripe.accounts.retrieve()
-    if (account.id !== process.env.AUTOBOTS_STRIPE_ACCOUNT_ID || account.charges_enabled !== true) return res.status(503).json({error:"Merchant configuration unavailable"})
+    await verifyLiveMerchant(true)
     const price = await stripe.prices.retrieve(livePrices[pkg.id],{expand:["product"]})
-    if (price.livemode !== true || !price.active || price.type !== "one_time" || price.currency !== "usd" || price.unit_amount !== pkg.credits || !price.product?.active || price.product.name.toLowerCase() !== pkg.name.toLowerCase()) return res.status(503).json({error:"Credit product configuration mismatch"})
+    if (!livePriceMatches(price,pkg)) return res.status(503).json({error:"Credit product configuration mismatch"})
     const orderId = crypto.randomUUID()
-    session = await stripe.checkout.sessions.create({mode:"payment",payment_method_types:["card"],line_items:[{price:price.id,quantity:1}],client_reference_id:orderId,success_url:"https://telehub.to",cancel_url:"https://telehub.to",metadata:{type:"credit_topup",user_id:user.id,package_id:pkg.id,order_id:orderId}},{idempotencyKey:orderId})
-    if (session.livemode !== true || new URL(session.url).origin !== "https://checkout.stripe.com") throw Error("Invalid session")
-    const {error} = await supabase.from("credit_topups").insert({user_id:user.id,provider:"stripe",provider_payment_id:session.id,provider_order_id:orderId,package_id:pkg.id,usd_amount:pkg.usd,credits:pkg.credits,pay_currency:"usd",price_amount:pkg.usd,status:"created"})
+    session = await stripe.checkout.sessions.create({mode:"payment",payment_method_types:["card"],line_items:[{price:price.id,quantity:1}],client_reference_id:orderId,success_url:liveReturnPage+"?stripeSession={CHECKOUT_SESSION_ID}",cancel_url:liveReturnPage,metadata:{type:"credit_topup",user_id:user.id,package_id:pkg.id,order_id:orderId}},{idempotencyKey:orderId})
+    const row = {user_id:user.id,provider:"stripe",provider_payment_id:session.id,provider_order_id:orderId,package_id:pkg.id,usd_amount:pkg.usd,credits:pkg.credits,pay_currency:"usd",price_amount:pkg.usd,status:"created"}
+    if (!liveSessionMatches(session,row,pkg) || session.status !== "open" || !stripeHostedUrl(session.url)) throw Error("Invalid session")
+    const {error} = await supabase.from("credit_topups").insert(row)
     if (error) throw error
-    return res.json({checkoutUrl:session.url})
+    return res.json({checkoutUrl:liveCheckoutPage+"#mode=live&token="+encodeURIComponent(makeLiveToken(session.id,liveTokenSecret))})
   } catch(err) {
     if(session?.id) { try { await stripe.checkout.sessions.expire(session.id) } catch {} }
     console.error("AutoBotsSales checkout failed",err?.code || "request_failed")
     return res.status(502).json({error:"Unable to create payment"})
   }
 })
+app.post("/api/shared-live/summary",async(req,res)=>{
+  res.set("Cache-Control","no-store"); res.set("Referrer-Policy","no-referrer"); res.vary("Origin")
+  if(req.get("Origin") !== "https://telehub.to") return res.sendStatus(403)
+  res.set("Access-Control-Allow-Origin","https://telehub.to")
+  if(!liveEnabled) return res.sendStatus(503)
+  const id = readLiveToken(req.body?.token,liveTokenSecret)
+  if(!id) return res.status(403).json({error:"Invalid or expired checkout"})
+  try {
+    await verifyLiveMerchant(true)
+    const order = await verifiedLiveOrder(id)
+    if(!order || order.row.status !== "created" || order.session.status !== "open" || order.session.payment_status !== "unpaid") return res.sendStatus(410)
+    const url = stripeHostedUrl(order.session.url)
+    if(!url) return res.sendStatus(410)
+    return res.json({merchant:"AutoBotsSales",sandbox:false,currency:"usd",cents:order.pkg.credits,credits:order.pkg.credits,checkoutUrl:url})
+  } catch(err) { console.error("Shared live summary failed",err?.code || "request_failed"); return res.sendStatus(502) }
+})
 app.get("/api/stripe/status", async(req,res)=>{
+  res.set("Cache-Control","no-store")
   const user=await requireUser(req,res); if(!user)return
-  const {data,error}=await supabase.from("credit_topups").select("status,credits").eq("provider","stripe").eq("provider_payment_id",String(req.query.session||"")).eq("user_id",user.id).single()
-  if(error||!data)return res.sendStatus(404)
-  return res.json(data)
+  const id = typeof req.query.session === "string" ? req.query.session : ""
+  if(!/^cs_live_[A-Za-z0-9_]+$/.test(id)) return res.sendStatus(400)
+  try {
+    const row = await loadLiveTopup(id)
+    if(!row || row.user_id !== user.id) return res.sendStatus(404)
+    if(row.status === "created" && stripe) {
+      await verifyLiveMerchant()
+      const s = await stripe.checkout.sessions.retrieve(id)
+      if(s.status === "expired") return res.json({status:"expired",credits:0})
+    }
+    return res.json({status:row.status,credits:row.credits})
+  } catch(err) { return res.sendStatus(502) }
 })
 app.post("/api/stripe/webhook",express.raw({type:"application/json"}),async(req,res)=>{
+  // Do not gate fulfillment of previously issued sessions on the creation switch.
   if(!stripe || !process.env.STRIPE_WEBHOOK_SECRET)return res.sendStatus(503)
   let event
   try {event=stripe.webhooks.constructEvent(req.body,req.headers["stripe-signature"],process.env.STRIPE_WEBHOOK_SECRET)}catch{return res.sendStatus(400)}
-  if(!event.livemode)return res.sendStatus(400)
-  if(event.type!=="checkout.session.completed")return res.sendStatus(200)
-  const session=event.data.object
-  if(session.metadata?.type!=="credit_topup" || session.payment_status!=="paid")return res.sendStatus(200)
-  if(!session.livemode || session.mode!=="payment" || session.currency!=="usd" || !Number.isInteger(session.amount_total) || session.client_reference_id!==session.metadata.order_id)return res.sendStatus(400)
+  if(event.livemode !== true || (event.account && event.account !== process.env.AUTOBOTS_STRIPE_ACCOUNT_ID))return res.sendStatus(400)
+  if(!["checkout.session.completed","checkout.session.expired","charge.refunded","charge.dispute.created","refund.updated"].includes(event.type))return res.sendStatus(200)
   try {
-    const account=await stripe.accounts.retrieve()
-    if(account.id!==process.env.AUTOBOTS_STRIPE_ACCOUNT_ID)return res.sendStatus(503)
-    const current=await stripe.checkout.sessions.retrieve(session.id)
-    const pkg=CREDIT_PACKAGE_CATALOG.find(p=>p.id===session.metadata.package_id)
-    const lines=await stripe.checkout.sessions.listLineItems(session.id,{limit:2})
-    if(!pkg || current.livemode!==true || current.status!=="complete" || current.payment_status!=="paid" || current.amount_total!==pkg.credits || current.amount_subtotal!==pkg.credits || current.currency!=="usd" || current.client_reference_id!==session.client_reference_id || current.metadata?.user_id!==session.metadata.user_id || current.metadata?.order_id!==session.metadata.order_id || current.metadata?.package_id!==pkg.id || current.metadata?.type!=="credit_topup" || lines.has_more || lines.data.length!==1 || lines.data[0].quantity!==1 || lines.data[0].amount_total!==pkg.credits)return res.sendStatus(400)
-    const {error}=await supabase.rpc("finalize_stripe_credit_topup",{p_session:session.id,p_order:session.metadata.order_id,p_user:session.metadata.user_id,p_package:session.metadata.package_id,p_cents:session.amount_total})
+    await verifyLiveMerchant()
+    if(["charge.refunded","charge.dispute.created","refund.updated"].includes(event.type)) {
+      // Durable reconciliation queue; wallet reversal policy must be approved before automation.
+      const object=event.data.object
+      const {error}=await supabase.from("stripe_wallet_review_events").upsert({event_id:event.id,event_type:event.type,object_id:object.id,payment_intent_id:typeof object.payment_intent === "string" ? object.payment_intent : object.payment_intent?.id || null,charge_id:typeof object.charge === "string" ? object.charge : object.charge?.id || (event.type === "charge.refunded" ? object.id : null),amount_cents:object.amount_refunded ?? object.amount ?? null},{onConflict:"event_id",ignoreDuplicates:true})
+      if(error)throw error
+      return res.sendStatus(200)
+    }
+    const incoming=event.data.object
+    if(incoming.metadata?.type!=="credit_topup")return res.sendStatus(200)
+    if(!incoming.id?.startsWith("cs_live_"))return res.sendStatus(400)
+    const order=await verifiedLiveOrder(incoming.id)
+    if(!order)return res.sendStatus(409)
+    const {session,row,pkg}=order
+    if(event.type === "checkout.session.expired") {
+      if(session.status !== "expired")return res.sendStatus(409)
+      const {error}=await supabase.from("credit_topups").update({status:"expired"}).eq("provider","stripe").eq("provider_payment_id",session.id).eq("status","created")
+      if(error)throw error
+      return res.sendStatus(200)
+    }
+    if(session.status!=="complete" || session.payment_status!=="paid" || !session.payment_intent)return res.sendStatus(409)
+    const intent=await stripe.paymentIntents.retrieve(session.payment_intent,{expand:["latest_charge"]})
+    const charge=intent.latest_charge
+    if(intent.livemode!==true || intent.status!=="succeeded" || intent.currency!=="usd" || intent.amount_received!==pkg.credits || !charge || typeof charge!=="object" || charge.paid!==true || charge.amount_refunded!==0 || charge.disputed===true)return res.sendStatus(409)
+    // The existing database RPC must enforce atomic uniqueness and row locking.
+    const {error}=await supabase.rpc("finalize_stripe_credit_topup",{p_session:session.id,p_order:row.provider_order_id,p_user:row.user_id,p_package:pkg.id,p_cents:session.amount_total})
     if(error)throw error
     return res.sendStatus(200)
-  }catch(err){console.error("Stripe fulfillment failed",err.message);return res.sendStatus(500)}
+  }catch(err){console.error("Stripe fulfillment failed",err?.code || "request_failed");return res.sendStatus(500)}
 })
-
-
-
 
 async function fetchNowPaymentsPaymentStatus(paymentId) {
   const r = await fetch(`https://api.nowpayments.io/v1/payment/${paymentId}`, {
