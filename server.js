@@ -1272,7 +1272,7 @@ const sandboxEnabled = Boolean(sandboxStripe && process.env.STRIPE_TEST_WEBHOOK_
 const sandboxPrices = {
   wallet_silver_5: process.env.STRIPE_TEST_PRICE_5,
   wallet_gold_10: process.env.STRIPE_TEST_PRICE_10,
-  wallet_gold_100: process.env.STRIPE_TEST_PRICE_100,
+  wallet_sponsor_100: process.env.STRIPE_TEST_PRICE_100,
 }
 // Ephemeral test ledger: restart clears it. No production fulfillment.
 const sandboxSessions = new Map()
@@ -1317,7 +1317,7 @@ app.get("/api/sandbox/status", async (req, res) => {
   if (!row || row.userId !== user.id) return res.sendStatus(404)
   return res.json({paid: row.paid, testCredits: row.paid ? row.pkg.credits : 0})
 })
-const livePrices = {wallet_silver_5: process.env.STRIPE_PRICE_5, wallet_gold_10: process.env.STRIPE_PRICE_10, wallet_gold_100: process.env.STRIPE_PRICE_100}
+const livePrices = {wallet_silver_5: process.env.STRIPE_PRICE_5, wallet_gold_10: process.env.STRIPE_PRICE_10, wallet_sponsor_100: process.env.STRIPE_PRICE_100}
 const liveTokenSecret = process.env.SHARED_LIVE_TOKEN_SECRET || ""
 const liveEnabled = Boolean(stripe && process.env.STRIPE_LIVE_ENABLED === "true" && process.env.SHARED_SANDBOX_ENABLED !== "true" && process.env.STRIPE_SANDBOX_ENABLED !== "true" && process.env.STRIPE_WEBHOOK_SECRET?.startsWith("whsec_") && /^acct_[A-Za-z0-9]+$/.test(process.env.AUTOBOTS_STRIPE_ACCOUNT_ID || "") && liveTokenSecret.length >= 32 && liveTokenSecret !== process.env.SHARED_SANDBOX_TOKEN_SECRET && liveTokenSecret !== process.env.SHARED_BRIDGE_SECRET && Object.values(livePrices).every(v => /^price_[A-Za-z0-9]+$/.test(v || "")) && new Set(Object.values(livePrices)).size === 3)
 const liveCheckoutPage = "https://telehub.to/checkout"
