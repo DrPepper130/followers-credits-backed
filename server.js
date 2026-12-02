@@ -2301,7 +2301,7 @@ app.post("/api/orders/create-guest-intent", async (req, res) => {
 
 
 
-const WALLET_CRYPTO_COINS = new Set(["ltc", "btc", "eth", "sol", "usdttrc20", "doge"])
+const WALLET_CRYPTO_COINS = new Set(["ltc", "btc", "eth", "usdcsol", "usdttrc20", "doge"])
 async function walletCryptoGet(path) {
   const r = await fetch("https://api.nowpayments.io/v1/" + path, {
     headers: { "x-api-key": process.env.NOWPAYMENTS_API_KEY }, signal: AbortSignal.timeout(12000)
