@@ -2301,117 +2301,49 @@ app.post("/api/orders/create-guest-intent", async (req, res) => {
 
 
 
+const WALLET_CRYPTO_COINS = new Set(["ltc", "btc", "eth", "sol", "usdttrc20", "doge"])
+async function walletCryptoGet(path) {
+  const r = await fetch("https://api.nowpayments.io/v1/" + path, {
+    headers: { "x-api-key": process.env.NOWPAYMENTS_API_KEY }, signal: AbortSignal.timeout(12000)
+  })
+  if (!r.ok) throw new Error("NOWPayments lookup unavailable")
+  return r.json()
+}
 app.post("/api/nowpayments/create-payment", async (req, res) => {
   try {
-    const {
-      userId,
-      packageId,
-      customUsdAmount,
-      payCurrency = "ltc",
-    } = req.body
-
-    if (!userId) {
-      return res.status(400).json({ error: "Missing userId" })
+    const user = await requireUser(req,res)
+    if (!user) return
+    const userId = user.id
+    if (req.body.userId && req.body.userId !== userId) return res.sendStatus(403)
+    const {customUsdAmount: usdAmount, payCurrency = "ltc"} = req.body
+    if (![5,10,100].includes(usdAmount) || !WALLET_CRYPTO_COINS.has(payCurrency))
+      return res.status(400).json({error:"Choose a supported currency and deposit amount."})
+    const credits = usdAmount * 100
+    const packageKey = "custom"
+    const orderId = `credit_${userId}_${crypto.randomUUID()}_${packageKey}`
+    const enabled = await walletCryptoGet("merchant/coins")
+    if (!Array.isArray(enabled.selectedCurrencies) || !enabled.selectedCurrencies.map(x=>String(x).toLowerCase()).includes(payCurrency))
+      return res.status(400).json({error:"This cryptocurrency is not currently enabled."})
+    const payout = process.env.NOWPAYMENTS_OUTCOME_CURRENCY
+    if (payout) {
+      const query = new URLSearchParams({currency_from:payCurrency,currency_to:payout,fiat_equivalent:"usd"})
+      const minimum = await walletCryptoGet("min-amount?"+query)
+      const minUsd = Number(minimum.fiat_equivalent)
+      if (!Number.isFinite(minUsd) || minUsd <= 0) throw new Error("Minimum payment unavailable")
+      if (usdAmount < minUsd) return res.status(400).json({error:`Minimum deposit for this currency is $${Math.ceil(minUsd*100)/100}. Choose a larger amount or another coin.`})
     }
-
-    let usdAmount = null
-    let credits = null
-    let packageLabel = null
-    let packageKey = null
-
-    if (packageId) {
-      const pkg = PACKAGES[packageId]
-
-      if (!pkg) {
-        return res.status(400).json({ error: "Invalid packageId" })
-      }
-
-      usdAmount = pkg.usd
-      credits = pkg.credits
-      packageLabel = pkg.label
-      packageKey = packageId
-    } else if (typeof customUsdAmount === "number") {
-      if (!Number.isFinite(customUsdAmount) || customUsdAmount <= 0) {
-        return res.status(400).json({ error: "Invalid custom amount" })
-      }
-
-      usdAmount = customUsdAmount
-      credits = Math.floor(customUsdAmount * 100)
-      packageLabel = `$${customUsdAmount} custom top-up`
-      packageKey = "custom"
-    } else {
-      return res.status(400).json({
-        error: "Missing packageId or customUsdAmount",
-      })
-    }
-
-    const orderId = `credit_${userId}_${Date.now()}_${packageKey}`
-
-    const payload = {
-      price_amount: usdAmount,
-      price_currency: "usd",
-      pay_currency: payCurrency,
-      order_id: orderId,
-      order_description: `Credits top-up ${packageLabel}`,
-      ipn_callback_url: `${BACKEND_BASE_URL}/api/nowpayments/ipn`,
-      success_url: `${APP_BASE_URL}/dashboard`,
-      cancel_url: `${APP_BASE_URL}/add-credits`,
-    }
-
+    // The provider also enforces its current minimum when creating a payment.
     const r = await fetch("https://api.nowpayments.io/v1/payment", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-api-key": process.env.NOWPAYMENTS_API_KEY,
-      },
-      body: JSON.stringify(payload),
+      method:"POST", headers:{"Content-Type":"application/json","x-api-key":process.env.NOWPAYMENTS_API_KEY},
+      body:JSON.stringify({price_amount:usdAmount,price_currency:"usd",pay_currency:payCurrency,order_id:orderId,order_description:`AutoBotsSales wallet top-up $${usdAmount}`,ipn_callback_url:`${BACKEND_BASE_URL}/api/nowpayments/ipn`}), signal:AbortSignal.timeout(20000)
     })
-
     const data = await r.json()
-
-    if (!r.ok) {
-      return res.status(500).json({
-        error: "Failed to create payment",
-        details: data,
-      })
-    }
-
-    const { error } = await supabase.from("credit_topups").insert({
-      user_id: userId,
-      provider: "nowpayments",
-      provider_payment_id: String(data.payment_id),
-      provider_order_id: orderId,
-      package_id: packageKey,
-      usd_amount: usdAmount,
-      credits,
-      pay_currency: data.pay_currency || payCurrency,
-      price_amount: data.pay_amount || null,
-      status: data.payment_status || "waiting",
-    })
-
-    if (error) {
-      return res.status(500).json({
-        error: "Failed to save topup",
-        details: error.message,
-      })
-    }
-
-    return res.json({
-      invoiceUrl: data.invoice_url || null,
-      payAddress: data.pay_address || null,
-      payAmount: data.pay_amount,
-      payCurrency: data.pay_currency,
-      paymentId: data.payment_id,
-      orderId,
-      credits,
-      usdAmount,
-    })
-  } catch (err) {
-    return res.status(500).json({
-      error: "Server error",
-      details: String(err),
-    })
-  }
+    if (!r.ok) return res.status(400).json({error:"Unable to create crypto payment. The amount may be below the current minimum; try another coin or larger deposit."})
+    if (!data.payment_id || !data.pay_address || !(Number(data.pay_amount)>0) || data.pay_currency!==payCurrency || Number(data.price_amount)!==usdAmount || data.price_currency!=="usd" || data.order_id!==orderId) throw new Error("Unexpected payment details")
+    const {error} = await supabase.from("credit_topups").insert({user_id:userId,provider:"nowpayments",provider_payment_id:String(data.payment_id),provider_order_id:orderId,package_id:packageKey,usd_amount:usdAmount,credits,pay_currency:payCurrency,price_amount:data.pay_amount,status:"waiting"})
+    if (error) throw error
+    return res.json({payAddress:data.pay_address,payAmount:data.pay_amount,payCurrency, paymentId:data.payment_id,orderId,credits,usdAmount,payExtraId:data.payin_extra_id ?? null})
+  } catch(err) { console.error("Crypto payment creation failed",err?.code || err?.message); return res.status(502).json({error:"Crypto payment unavailable. Please try again later."}) }
 })
 
 app.get("/api/nowpayments/payment-status", async (req, res) => {
@@ -2487,78 +2419,29 @@ app.post(
       }
 
       const payload = JSON.parse(rawBody)
-      const { payment_id, order_id, payment_status } = payload
-
-      const { data: existing, error: findErr } = await supabase
-        .from("credit_topups")
-        .select("*")
-        .eq("provider_order_id", order_id)
-        .single()
-
-      if (findErr || !existing) {
-        return res.status(404).send("topup not found")
+      const { payment_id, order_id } = payload
+      if (!payment_id || !order_id) return res.sendStatus(400)
+      const {data: existing,error: findErr} = await supabase.from("credit_topups").select("*").eq("provider","nowpayments").eq("provider_order_id",order_id).single()
+      if (findErr || !existing) return res.sendStatus(404)
+      if (String(payment_id)!==String(existing.provider_payment_id)) return res.sendStatus(409)
+      if (existing.status==="finished") return res.sendStatus(200)
+      // Re-fetch the payment using merchant credentials; never trust a browser or IPN amount alone.
+      const p = await fetchNowPaymentsPaymentStatus(encodeURIComponent(String(payment_id)))
+      if (String(p.payment_id)!==String(existing.provider_payment_id) || p.order_id!==order_id || p.pay_currency!==existing.pay_currency || p.price_currency!=="usd" || Number(p.price_amount)!==Number(existing.usd_amount)) return res.sendStatus(409)
+      const status = normalizeNowPaymentsStatus(p.payment_status)
+      if (status!=="finished") {
+        const {error}=await supabase.from("credit_topups").update({status}).eq("id",existing.id).eq("provider","nowpayments").neq("status","finished")
+        if(error) throw error
+        return res.sendStatus(200)
       }
-
-      const originalPrice = Number(payload.price_amount || existing.usd_amount || 0)
-      const actuallyPaid = Number(payload.actually_paid_fiat || 0)
-
-      const isPaidEnough = actuallyPaid >= originalPrice * 0.99
-
-      await supabase
-        .from("credit_topups")
-        .update({
-          provider_payment_id: String(payment_id ?? existing.provider_payment_id),
-          status: isPaidEnough ? "finished" : payment_status,
-          paid_at:
-            payment_status === "finished" || isPaidEnough
-              ? (existing.paid_at || new Date().toISOString())
-              : existing.paid_at,
-        })
-        .eq("id", existing.id)
-
-      if (existing.status === "finished") {
-        return res.status(200).send("already processed")
+      // Compare received crypto to the original quoted amount. Underpayments require review.
+      if (!(Number(existing.price_amount)>0) || !Number.isFinite(Number(p.actually_paid)) || Number(p.actually_paid)<Number(existing.price_amount)) {
+        console.warn("Crypto underpayment requires review",order_id)
+        return res.sendStatus(409)
       }
-
-      if (payment_status !== "finished" && !isPaidEnough) {
-        return res.status(200).send("ignored")
-      }
-
-      const { data: wallet, error: walletErr } = await supabase
-        .from("wallets")
-        .select("credit_balance")
-        .eq("user_id", existing.user_id)
-        .single()
-
-      if (walletErr || !wallet) {
-        return res.status(500).send("wallet not found")
-      }
-
-      const newBalance = wallet.credit_balance + existing.credits
-
-      const { error: updateWalletErr } = await supabase
-        .from("wallets")
-        .update({ credit_balance: newBalance })
-        .eq("user_id", existing.user_id)
-
-      if (updateWalletErr) {
-        return res.status(500).send("wallet update failed")
-      }
-
-      await supabase.from("credit_transactions").insert({
-        user_id: existing.user_id,
-        amount: existing.credits,
-        type: "topup",
-      })
-
-      await supabase.from("orders").insert({
-        user_id: existing.user_id,
-        product_name: `Credits top-up (${existing.package_id})`,
-        amount: existing.credits,
-        status: "paid",
-      })
-
-      return res.status(200).send("ok")
+      const {error}=await supabase.rpc("finalize_nowpayments_wallet_topup",{p_order:order_id,p_payment:String(payment_id),p_coin:p.pay_currency,p_usd:Number(p.price_amount),p_received:Number(p.actually_paid)})
+      if(error) throw error
+      return res.sendStatus(200)
     } catch (err) {
       return res.status(500).send(String(err))
     }
