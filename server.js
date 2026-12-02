@@ -1340,7 +1340,7 @@ async function loadLiveTopup(id) {
   return data
 }
 function liveSessionMatches(s, row, pkg) {
-  return Boolean(s && row && pkg && s.id === row.provider_payment_id && s.livemode === true && s.mode === "payment" && s.currency === "usd" && s.amount_total === pkg.credits && s.amount_subtotal === pkg.credits && s.client_reference_id === row.provider_order_id && s.metadata?.type === "credit_topup" && s.metadata?.order_id === row.provider_order_id && s.metadata?.user_id === row.user_id && s.metadata?.package_id === pkg.id && row.package_id === pkg.id && Number(row.credits) === pkg.credits && Number(row.usd_amount) === pkg.usd && row.pay_currency === "usd" && row.provider === "stripe")
+  return Boolean(s && row && pkg && s.id === row.provider_payment_id && s.livemode === true && s.mode === "payment" && s.currency === "usd" && s.amount_total === pkg.credits && s.amount_subtotal === pkg.credits && s.client_reference_id === row.provider_order_id && s.metadata?.type === "rank_package" && s.metadata?.order_id === row.provider_order_id && s.metadata?.user_id === row.user_id && s.metadata?.package_id === pkg.id && row.package_id === pkg.id && Number(row.credits) === pkg.credits && Number(row.usd_amount) === pkg.usd && row.pay_currency === "usd" && row.provider === "stripe")
 }
 async function verifiedLiveOrder(id) {
   const row = await loadLiveTopup(id)
@@ -1372,7 +1372,7 @@ app.post("/api/stripe/create-credit-checkout", async (req,res) => {
     const price = await stripe.prices.retrieve(livePrices[pkg.id],{expand:["product"]})
     if (!livePriceMatches(price,pkg)) return res.status(503).json({error:"Credit product configuration mismatch"})
     const orderId = crypto.randomUUID()
-    session = await stripe.checkout.sessions.create({mode:"payment",payment_method_types:["card"],line_items:[{price:price.id,quantity:1}],client_reference_id:orderId,success_url:liveReturnPage+"?stripeSession={CHECKOUT_SESSION_ID}",cancel_url:liveReturnPage,metadata:{type:"credit_topup",user_id:user.id,package_id:pkg.id,order_id:orderId}},{idempotencyKey:orderId})
+    session = await stripe.checkout.sessions.create({mode:"payment",payment_method_types:["card"],line_items:[{price:price.id,quantity:1}],client_reference_id:orderId,success_url:liveReturnPage+"?stripeSession={CHECKOUT_SESSION_ID}",cancel_url:"https://telehub.to",metadata:{type:"credit_topup",user_id:user.id,package_id:pkg.id,order_id:orderId}},{idempotencyKey:orderId})
     const row = {user_id:user.id,provider:"stripe",provider_payment_id:session.id,provider_order_id:orderId,package_id:pkg.id,usd_amount:pkg.usd,credits:pkg.credits,pay_currency:"usd",price_amount:pkg.usd,status:"created"}
     if (!liveSessionMatches(session,row,pkg) || session.status !== "open" || !stripeHostedUrl(session.url)) throw Error("Invalid session")
     const {error} = await supabase.from("credit_topups").insert(row)
