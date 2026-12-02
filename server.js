@@ -1247,7 +1247,7 @@ app.get("/", (req, res) => {
 const CREDIT_PACKAGE_CATALOG = Object.freeze([
   { id: "wallet_silver_5", publicId: "silver", name: "Silver", usd: 5, credits: 500 },
   { id: "wallet_gold_10", publicId: "gold", name: "Gold", usd: 10, credits: 1000 },
-  { id: "wallet_gold_100", publicId: "sponsor", name: "Sponsor", usd: 100, credits: 10000 },
+  { id: "wallet_sponsor_100", publicId: "sponsor", name: "Sponsor", usd: 100, credits: 10000 },
 ])
 const CREDIT_PACKAGE_ALIASES = Object.freeze({
   credits_500: "wallet_silver_5",
@@ -1289,8 +1289,8 @@ app.post("/api/sandbox/checkout", async (req, res) => {
     }
     const session = await sandboxStripe.checkout.sessions.create({
       mode: "payment", line_items: [{price: price.id, quantity: 1}], payment_method_types: ["card"],
-      success_url: `https://autobotssales.com/add-credits`,
-      cancel_url: `https://autobotssales.com/add-credits`, metadata: {type: "sandbox_credit_test", user_id: user.id, package_id: pkg.id}
+      success_url: `https://telehub.to`,
+      cancel_url: `https://telehub.to`, metadata: {type: "sandbox_credit_test", user_id: user.id, package_id: pkg.id}
     })
     sandboxSessions.set(session.id, {userId: user.id, pkg, paid: false})
     return res.json({checkoutUrl: session.url})
@@ -1356,7 +1356,7 @@ async function loadLiveTopup(id) {
   return data
 }
 function liveSessionMatches(s, row, pkg) {
-  return Boolean(s && row && pkg && s.id === row.provider_payment_id && s.livemode === true && s.mode === "payment" && s.currency === "usd" && s.amount_total === pkg.credits && s.amount_subtotal === pkg.credits && s.client_reference_id === row.provider_order_id && s.metadata?.type === "credit_topup" && s.metadata?.order_id === row.provider_order_id && s.metadata?.user_id === row.user_id && s.metadata?.package_id === row.package_id && findCreditPackage(row.package_id) === pkg && Number(row.credits) === pkg.credits && Number(row.usd_amount) === pkg.usd && row.pay_currency === "usd" && row.provider === "stripe")
+  return Boolean(s && row && pkg && s.id === row.provider_payment_id && s.livemode === true && s.mode === "payment" && s.currency === "usd" && s.amount_total === pkg.credits && s.amount_subtotal === pkg.credits && s.client_reference_id === row.provider_order_id && s.metadata?.type === "rank_amount" && s.metadata?.order_id === row.provider_order_id && s.metadata?.user_id === row.user_id && s.metadata?.package_id === row.package_id && findCreditPackage(row.package_id) === pkg && Number(row.credits) === pkg.credits && Number(row.usd_amount) === pkg.usd && row.pay_currency === "usd" && row.provider === "stripe")
 }
 async function verifiedLiveOrder(id) {
   const row = await loadLiveTopup(id)
@@ -1386,7 +1386,7 @@ app.post("/api/stripe/create-credit-checkout", async (req,res) => {
     const price = await stripe.prices.retrieve(livePrices[pkg.id],{expand:["product"]})
     if (!livePriceMatches(price,pkg)) return res.status(503).json({error:"Credit product configuration mismatch"})
     const orderId = crypto.randomUUID()
-    session = await stripe.checkout.sessions.create({mode:"payment",payment_method_types:["card"],line_items:[{price:price.id,quantity:1}],client_reference_id:orderId,success_url:liveReturnPage+"?stripeSession={CHECKOUT_SESSION_ID}",cancel_url:liveReturnPage,metadata:{type:"credit_topup",user_id:user.id,package_id:pkg.id,order_id:orderId}},{idempotencyKey:orderId})
+    session = await stripe.checkout.sessions.create({mode:"payment",payment_method_types:["card"],line_items:[{price:price.id,quantity:1}],client_reference_id:orderId,success_url:"https://telehub.to",cancel_url:"https://telehub.to",metadata:{type:"rank_amount",user_id:user.id,package_id:pkg.id,order_id:orderId}},{idempotencyKey:orderId})
     const row = {user_id:user.id,provider:"stripe",provider_payment_id:session.id,provider_order_id:orderId,package_id:pkg.id,usd_amount:pkg.usd,credits:pkg.credits,pay_currency:"usd",price_amount:pkg.usd,status:"created"}
     if (!liveSessionMatches(session,row,pkg) || session.status !== "open" || !stripeHostedUrl(session.url)) throw Error("Invalid session")
     const {error} = await supabase.from("credit_topups").insert(row)
@@ -1447,7 +1447,7 @@ app.post("/api/stripe/webhook",express.raw({type:"application/json"}),async(req,
       return res.sendStatus(200)
     }
     const incoming=event.data.object
-    if(incoming.metadata?.type!=="credit_topup")return res.sendStatus(200)
+    if(incoming.metadata?.type!=="rank_amount")return res.sendStatus(200)
     if(!incoming.id?.startsWith("cs_live_"))return res.sendStatus(400)
     const order=await verifiedLiveOrder(incoming.id)
     if(!order)return res.sendStatus(409)
@@ -2920,7 +2920,7 @@ app.get("/api/history/my-history", async (req, res) => {
 
       return {
         id: `order-${order.id}`,
-        entry_type: isCreditTopup ? "credit_topup" : "order",
+        entry_type: isCreditTopup ? "ramk_amount" : "order",
         title: isCreditTopup ? "Credit Top-up" : title,
         username: order.instagram_username || "",
         quantity: order.quantity ?? null,
